@@ -110,6 +110,7 @@ type activeRun struct {
 	taskID      int64
 	token       string
 	accountID   int64             // the run's Claude account; 0 = Default
+	provider    string            // snapshot at start; never charge a Codex error to a Claude account
 	request     *store.Message    // the user's last message delivered at start (chat runs only)
 	replyTask   int64             // != 0 = a run with no task that only delivered replies on this task (a comment): its answer goes on the task, not in chat
 	commented   bool              // the run commented on a task itself (comment_task)

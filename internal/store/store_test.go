@@ -63,8 +63,8 @@ func TestOpenAppliesMigrationsOnce(t *testing.T) {
 		if err := s.db.QueryRow("PRAGMA user_version").Scan(&v); err != nil {
 			t.Fatal(err)
 		}
-		if v != 70 {
-			t.Fatalf("user_version = %d, want 70", v)
+		if v != 71 {
+			t.Fatalf("user_version = %d, want 71", v)
 		}
 		s.Close()
 	}
@@ -506,6 +506,8 @@ func TestMigrationClearsEmojiAvatars(t *testing.T) {
 		// 070 (git events in hooks)
 		// (project_hooks and hook_runs were dropped above with 056)
 		`DROP TABLE git_seen`, `DROP TABLE git_seen_checkouts`,
+		// 071 (optional runner provider)
+		`ALTER TABLE agents DROP COLUMN provider`,
 	} {
 		if _, err := s.db.Exec(q); err != nil {
 			t.Fatal(err)

@@ -19,7 +19,8 @@ type agentInput struct {
 	Name             string   `json:"name"`
 	Role             string   `json:"role"`
 	Model            string   `json:"model"`
-	Effort           *string  `json:"effort"` // missing = keep the saved one (older clients); "" = Claude Code's default
+	Provider         *string  `json:"provider"` // missing = preserve the saved provider; new agents default to Claude
+	Effort           *string  `json:"effort"`   // missing = keep the saved one (older clients); "" = Claude Code's default
 	Background       string   `json:"background"`
 	Instructions     string   `json:"instructions"`
 	DoneDef          string   `json:"doneDef"`
@@ -40,6 +41,9 @@ func (in agentInput) apply(a *store.Agent) error {
 	a.Responsibilities = strings.TrimSpace(in.Responsibilities)
 	if in.Effort != nil {
 		a.Effort = *in.Effort
+	}
+	if in.Provider != nil {
+		a.Provider = *in.Provider
 	}
 	a.ParentID, a.ReviewerID = in.ParentID, in.ReviewerID
 	a.FolderID = in.FolderID // a folder from another project: LinkError from store, 400
@@ -95,6 +99,7 @@ func (s *Server) updateAgent(w http.ResponseWriter, r *http.Request) {
 		fail(w, err)
 		return
 	}
+	oldProvider := a.Provider
 	var in agentInput
 	if err := decode(r, &in); err != nil {
 		fail(w, err)
@@ -102,6 +107,10 @@ func (s *Server) updateAgent(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := in.apply(&a); err != nil {
 		fail(w, err)
+		return
+	}
+	if (oldProvider == "codex") != (a.Provider == "codex") && s.team.ActiveRunID(id) != "" {
+		writeErr(w, http.StatusConflict, "stop the agent before changing its provider")
 		return
 	}
 	if err := s.st.UpdateAgent(a); errors.Is(err, store.ErrConflict) {

@@ -33,10 +33,13 @@ func CheckAgentFields(a *store.Agent) error {
 	if store.ReservedAgentName(a.Name) {
 		return errors.New(store.ErrReservedName)
 	}
-	if !models.Valid(a.Model) {
+	if !models.ValidProvider(a.Provider) {
+		return errors.New("unknown provider: " + a.Provider)
+	}
+	if !models.ValidForProvider(a.Provider, a.Model) {
 		return errors.New("unknown model: " + a.Model)
 	}
-	if !models.ValidEffort(a.Effort) {
+	if !models.ValidEffortForProvider(a.Provider, a.Effort) {
 		return errors.New("unknown effort: " + a.Effort)
 	}
 	tools := []string{}
