@@ -20,6 +20,9 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"hobstack/internal/codexcli"
+	"hobstack/internal/models"
 )
 
 var (
@@ -29,14 +32,16 @@ var (
 
 // Spec describes a run: what arguments claude gets and where it runs.
 type Spec struct {
-	ID      string               // the run's id (NewID()); generated if empty
-	Key     string               // one active run per key (e.g. "agent-12")
-	Dir     string               // working directory
-	Args    []string             // the arguments for claude, without the binary
-	Prompt  string               // the turn message: sent to claude -p on stdin (not as an argument: Windows caps a command line at 32767 characters) and shown in the start event
-	Env     []string             // K=V added to the environment; non-empty = the inherited account variables are removed (see procEnv)
-	HookEnv []string             // K=V appended to the environment without removing anything (the HOBSTACK_* variables of project hooks)
-	OnBash  func(command string) // called after each Bash tool result (failed or not) with its command, from the reading goroutine: must not block; nil = none
+	Provider string               // empty or "claude" = existing Claude runner; "codex" = opt in
+	Codex    codexcli.Options     // used only when Provider is "codex"
+	ID       string               // the run's id (NewID()); generated if empty
+	Key      string               // one active run per key (e.g. "agent-12")
+	Dir      string               // working directory
+	Args     []string             // the arguments for claude, without the binary
+	Prompt   string               // the turn message: sent to claude -p on stdin (not as an argument: Windows caps a command line at 32767 characters) and shown in the start event
+	Env      []string             // K=V added to the environment; non-empty = the inherited account variables are removed (see procEnv)
+	HookEnv  []string             // K=V appended to the environment without removing anything (the HOBSTACK_* variables of project hooks)
+	OnBash   func(command string) // called after each Bash tool result (failed or not) with its command, from the reading goroutine: must not block; nil = none
 }
 
 // Command is a Bash command run by the agent; OK is false when the result was is_error (failed or blocked).
@@ -190,7 +195,8 @@ type Manager struct {
 	logDir string
 
 	mu        sync.Mutex
-	claudeBin string // "" = Claude Code is not installed yet (SetClaude sets it after installation)
+	claudeBin string        // "" = Claude Code is not installed yet (SetClaude sets it after installation)
+	findCodex func() string // tests replace discovery so they never launch the installed CLI
 	runs      map[string]*Run
 	active    map[string]string // Key -> the active run's id
 }
@@ -198,9 +204,13 @@ type Manager struct {
 func NewManager(claudeBin, logDir string) *Manager {
 	return &Manager{
 		claudeBin: claudeBin,
-		logDir:    logDir,
-		runs:      map[string]*Run{},
-		active:    map[string]string{},
+		findCodex: func() string {
+			home, _ := os.UserHomeDir()
+			return codexcli.Find(home)
+		},
+		logDir: logDir,
+		runs:   map[string]*Run{},
+		active: map[string]string{},
 	}
 }
 
@@ -283,7 +293,67 @@ func (m *Manager) Start(spec Spec, onDone func(Outcome)) (*Run, error) {
 	}
 
 	bin := m.Claude()
-	if bin == "" {
+	if !models.ValidProvider(spec.Provider) {
+		release()
+		return nil, fmt.Errorf("unknown runner provider: %s", spec.Provider)
+	}
+	isCodex := spec.Provider == "codex"
+	name := "claude"
+	var outputDir, output string
+	cleanup := func() {
+		if outputDir != "" {
+			os.RemoveAll(outputDir)
+		}
+	}
+	if isCodex {
+		name = "codex"
+		bin = m.findCodex()
+		if bin == "" {
+			release()
+			return nil, ErrNoCodex
+		}
+		servers, err := codexcli.MCPServers(context.Background(), bin, spec.Dir, procEnv(spec.Env, spec.HookEnv))
+		if err != nil {
+			release()
+			return nil, err
+		}
+		spec.Codex.DisabledMCP = servers
+		if spec.Codex.TeamURL != "" {
+			for {
+				spec.Codex.TeamName = "hobstack_" + NewID()
+				found := false
+				for _, server := range servers {
+					if server.Name == spec.Codex.TeamName {
+						found = true
+					}
+				}
+				if !found {
+					break
+				}
+			}
+			spec.Prompt = strings.ReplaceAll(spec.Prompt, "mcp__team__", "mcp__"+spec.Codex.TeamName+"__")
+		}
+		outputDir, err = os.MkdirTemp(m.logDir, "codex-")
+		if err != nil {
+			release()
+			return nil, err
+		}
+		output, err = filepath.Abs(filepath.Join(outputDir, "result.txt"))
+		if err != nil {
+			cleanup()
+			release()
+			return nil, err
+		}
+		dir, err := filepath.Abs(spec.Dir)
+		if err == nil {
+			spec.Args, err = spec.Codex.Args(dir, output)
+		}
+		if err != nil {
+			cleanup()
+			release()
+			return nil, err
+		}
+	} else if bin == "" {
 		release()
 		return nil, ErrNoClaude
 	}
@@ -298,18 +368,21 @@ func (m *Manager) Start(spec Spec, onDone func(Outcome)) (*Run, error) {
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
+		cleanup()
 		cancel()
 		release()
 		return nil, err
 	}
 	stderr, err := cmd.StderrPipe()
 	if err != nil {
+		cleanup()
 		cancel()
 		release()
 		return nil, err
 	}
 	logFile, err := os.Create(filepath.Join(m.logDir, spec.ID+".jsonl"))
 	if err != nil {
+		cleanup()
 		cancel()
 		release()
 		return nil, err
@@ -327,14 +400,15 @@ func (m *Manager) Start(spec Spec, onDone func(Outcome)) (*Run, error) {
 	}
 
 	if err := cmd.Start(); err != nil {
+		cleanup()
 		logFile.Close()
 		os.Remove(logFile.Name()) // nothing ran: no empty run log (the error goes to the app log through the caller)
 		cancel()
 		release()
 		if n := cmdLineLen(bin, spec.Args); runtime.GOOS == "windows" && n > winCmdLineMax {
-			return nil, fmt.Errorf("cannot start claude: the command line has %d characters, over the %d Windows allows; shorten the project's brief or context or the agent's instructions: %w", n, winCmdLineMax, err)
+			return nil, fmt.Errorf("cannot start %s: the command line has %d characters, over the %d Windows allows; shorten the project's brief or context or the agent's instructions: %w", name, n, winCmdLineMax, err)
 		}
-		return nil, fmt.Errorf("cannot start claude: %w", err)
+		return nil, fmt.Errorf("cannot start %s: %w", name, err)
 	}
 
 	m.mu.Lock()
@@ -342,7 +416,14 @@ func (m *Manager) Start(spec Spec, onDone func(Outcome)) (*Run, error) {
 	m.mu.Unlock()
 
 	run.publish(mustJSON(map[string]any{"type": "app_start", "prompt": spec.Prompt}))
-	go m.pump(run, cmd, stdout, stderr, onDone)
+	if isCodex {
+		go func() {
+			defer cancel()
+			m.pumpCodex(run, cmd, stdout, stderr, output, cleanup, onDone)
+		}()
+	} else {
+		go m.pump(run, cmd, stdout, stderr, onDone)
+	}
 	return run, nil
 }
 
@@ -436,6 +517,10 @@ func (m *Manager) pump(run *Run, cmd *exec.Cmd, stdout, stderr io.Reader, onDone
 	run.mu.Unlock()
 
 	out := tr.outcome(run.ID, waitErr, stopped)
+	m.complete(run, out, onDone)
+}
+
+func (m *Manager) complete(run *Run, out Outcome, onDone func(Outcome)) {
 	done := map[string]any{"type": "app_done", "status": out.Status}
 	if out.Error != "" {
 		done["error"] = out.Error
@@ -476,6 +561,8 @@ func (m *Manager) ActiveCount() int {
 
 // ErrNoClaude: Claude Code is not installed (or HobStack did not find it).
 var ErrNoClaude = errors.New("Claude Code (claude) is not installed; install it from HobStack's start page")
+
+var ErrNoCodex = errors.New("Codex CLI (codex) is not installed; install it and sign in before selecting the Codex provider")
 
 // SetClaude changes the claude binary (after the in-app install).
 func (m *Manager) SetClaude(bin string) {

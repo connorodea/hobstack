@@ -55,7 +55,7 @@ func (t *Team) finishCard(ar activeRun, agentID int64, hash string, o runner.Out
 	switch {
 	case o.Status == store.RunStopped:
 		return t.st.SetCardState(card.ID, store.CardStopped, o.RunID, "")
-	case o.Status == store.RunFailed && (runner.IsAuthError(o.Error) || runner.IsLimitError(o.Error)):
+	case ar.provider != "codex" && o.Status == store.RunFailed && (runner.IsAuthError(o.Error) || runner.IsLimitError(o.Error)):
 		// the account failed: the card is Failed (with Retry), the project goes on pause as with any run.
 		// Not waiting: on pause brainstorming keeps going, the card would restart endlessly with the account down
 		if err := t.st.SetCardState(card.ID, store.CardFailed, o.RunID, o.Error); err != nil {

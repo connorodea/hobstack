@@ -10,11 +10,13 @@ import (
 	"strings"
 	"time"
 
+	"hobstack/internal/codexcli"
 	"hobstack/internal/config"
 	"hobstack/internal/devstate"
 	"hobstack/internal/gitsnap"
 	"hobstack/internal/library"
 	"hobstack/internal/mcp"
+	"hobstack/internal/models"
 	"hobstack/internal/prompt"
 	"hobstack/internal/runner"
 	"hobstack/internal/store"
@@ -35,21 +37,37 @@ type runOpts struct {
 
 // startRunOpts starts a run for the agent (TaskID 0 = run without a task: chat, notifications). Called with t.work locked.
 func (t *Team) startRunOpts(p store.Project, a store.Agent, agents []store.Agent, o runOpts) error {
+	if !models.ValidProvider(a.Provider) {
+		return fmt.Errorf("unknown runner provider: %s", a.Provider)
+	}
+	isCodex := a.Provider == "codex"
 	taskID, turn, card := o.TaskID, o.Turn, o.Card
+	if isCodex && taskID == 0 && card == nil {
+		history, err := t.codexHistory(a.ID)
+		if err != nil {
+			return err
+		}
+		if history != "" {
+			turn = history + "\n\n" + turn
+		}
+	}
 	home := store.HomeFolder(a, p.Folders)
 	if info, err := os.Stat(home.Path); err != nil || !info.IsDir() {
 		return fmt.Errorf("the folder %s (%s) does not exist", home.Name, home.Path)
 	}
 
 	// the project's Claude account; fail closed: a project with an account does not run on the default one
-	acct, err := t.st.ProjectAccount(p.ID)
-	if err != nil {
-		return fmt.Errorf("Claude account: %w", err)
-	}
+	var err error
 	var env []string
 	var accountID int64
-	if acct != nil {
-		env, accountID = acct.Env(), acct.ID
+	if !isCodex {
+		acct, err := t.st.ProjectAccount(p.ID)
+		if err != nil {
+			return fmt.Errorf("Claude account: %w", err)
+		}
+		if acct != nil {
+			env, accountID = acct.Env(), acct.ID
+		}
 	}
 
 	// the project's other folders: the agent can read them (it writes only in its own)
@@ -109,6 +127,9 @@ func (t *Team) startRunOpts(p store.Project, a store.Agent, agents []store.Agent
 		} else {
 			libBuild = b
 		}
+	}
+	if isCodex && len(libBuild.MCPServers) > 0 {
+		return fmt.Errorf("Codex runner does not yet support Library MCP servers; use a project without them")
 	}
 	if libBuild.PluginDir != "" {
 		extraArgs = append(extraArgs, "--plugin-dir", libBuild.PluginDir)
@@ -181,7 +202,7 @@ func (t *Team) startRunOpts(p store.Project, a store.Agent, agents []store.Agent
 	}
 	// Claude keeps the system prompt from the start of the session. If it changed
 	// (agent or project edited), --resume would ignore it, so we start a new session.
-	resume := sessionID != "" && sessionHash == hash
+	resume := !isCodex && sessionID != "" && sessionHash == hash
 	// task started before the setting: resume the agent's chat session, but --resume keeps the session id,
 	// so without --fork-session the task and the chat would write into the same conversation
 	fork := resume && onTask && sessionID == a.SessionID
@@ -268,7 +289,7 @@ func (t *Team) startRunOpts(p store.Project, a store.Agent, agents []store.Agent
 	}
 	t.mu.Lock()
 	t.tokens[token] = caller
-	t.active[a.ID] = activeRun{runID: runID, projectID: p.ID, taskID: taskID, token: token, accountID: accountID, snap: snap,
+	t.active[a.ID] = activeRun{runID: runID, projectID: p.ID, taskID: taskID, token: token, accountID: accountID, provider: a.Provider, snap: snap,
 		cardID: cardID, topicID: topicID, taskSession: onTask, handover: o.Handover, dir: home.Path, agentName: a.Name, started: t.now(), replyTask: o.ReplyTask,
 		gitStop: gitStop}
 	t.mu.Unlock()
@@ -304,7 +325,7 @@ func (t *Team) startRunOpts(p store.Project, a store.Agent, agents []store.Agent
 	// the project's Claude Code hooks (not for brainstorming): rule files + the wrapper's environment
 	var hookCmds []prompt.HookCmd
 	var hookEnv []string
-	if card == nil {
+	if card == nil && !isCodex {
 		hookCmds, hookEnv = t.claudeHooks(p, a, taskID)
 	}
 
@@ -318,14 +339,20 @@ func (t *Team) startRunOpts(p store.Project, a store.Agent, agents []store.Agent
 	}
 	runAgent.SessionID = sessionID // args puts --resume with it (in brainstorming, the topic's session)
 	spec := runner.Spec{
-		ID:      runID,
-		Key:     fmt.Sprintf("agent-%d", a.ID),
-		Dir:     home.Path,
-		Args:    append(t.args(p, runAgent, system, turn, mcpCfg, resume, fork, libBuild, cmdDeny, granted, hookCmds), extraArgs...),
-		Prompt:  turn,
-		Env:     env,
-		HookEnv: hookEnv,
-		OnBash:  onBash,
+		Provider: a.Provider,
+		ID:       runID,
+		Key:      fmt.Sprintf("agent-%d", a.ID),
+		Dir:      home.Path,
+		Args:     append(t.args(p, runAgent, system, turn, mcpCfg, resume, fork, libBuild, cmdDeny, granted, hookCmds), extraArgs...),
+		Prompt:   turn,
+		Env:      env,
+		HookEnv:  hookEnv,
+		OnBash:   onBash,
+	}
+	if isCodex {
+		spec.Args, spec.HookEnv = nil, nil
+		spec.Prompt = system + "\n\n" + turn
+		spec.Codex = codexcli.Options{Model: a.Model, Effort: a.Effort, TeamURL: t.baseURL + "/mcp/" + token}
 	}
 	agentID := a.ID
 	if _, err := t.runs.Start(spec, func(o runner.Outcome) { t.finish(agentID, hash, o) }); err != nil {
@@ -523,6 +550,14 @@ func (t *Team) recordOutcome(ar activeRun, agentID int64, hash string, o runner.
 	if err := t.st.SetRunContext(o.RunID, o.ContextTokens, o.ContextWindow); err != nil {
 		return err
 	}
+	// Do not restore the old CLI's session/context if a provider changed as the run started.
+	current, err := t.st.GetAgent(agentID)
+	if err != nil {
+		return err
+	}
+	if (current.Provider == "codex") != (ar.provider == "codex") {
+		o.SessionID, o.ContextTokens, o.ContextWindow = "", 0, 0
+	}
 	if ar.cardID != 0 {
 		return t.finishCard(ar, agentID, hash, o)
 	}
@@ -567,10 +602,10 @@ func (t *Team) recordOutcome(ar activeRun, agentID int64, hash string, o runner.
 	unverified := t.recordDenials(ar, a, o.Denials)
 	t.recordChanges(ar, a, o)
 	t.recordLibraryUses(ar, a, o)
-	if o.Status == store.RunFailed && runner.IsAuthError(o.Error) {
+	if ar.provider != "codex" && o.Status == store.RunFailed && runner.IsAuthError(o.Error) {
 		return t.authFailed(ar, a, o.Error)
 	}
-	if o.Status == store.RunFailed && runner.IsLimitError(o.Error) {
+	if ar.provider != "codex" && o.Status == store.RunFailed && runner.IsLimitError(o.Error) {
 		return t.limitHit(ar, a, o.Error)
 	}
 	if o.Status == store.RunFailed {

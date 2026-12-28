@@ -2,6 +2,8 @@
 
 Local Claude Code agent teams. A single Go binary, with a browser UI on 127.0.0.1.
 
+An [optional Codex CLI runner](docs/codex-runner.md) can be selected per agent through the API. Claude remains the default.
+
 **Website: [hobstack.com](https://hobstack.com)** · [Download](https://github.com/HobStack/hobstack/releases/latest)
 
 A project's team is a hierarchy: you give goals to the root agents, leads split the work
